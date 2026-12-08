@@ -1,0 +1,70 @@
+pipeline {
+    agent none
+    parameters {
+        string(name: 'STAGING_BUILD', defaultValue: '', trim: true,
+            description: 'Number of the successful inventory-staging build to promote')
+    }
+    options {
+        disableConcurrentBuilds()
+        skipDefaultCheckout()
+        timestamps()
+        timeout(time: 60, unit: 'MINUTES')
+    }
+    stages {
+        stage('Select tested release') {
+            agent { label 'inventory-production' }
+            steps {
+                deleteDir()
+                checkout scm
+                script {
+                    if (!(params.STAGING_BUILD ==~ /[1-9][0-9]*/)) {
+                        error('Enter a successful inventory-staging build number.')
+                    }
+                }
+                copyArtifacts projectName: 'inventory-staging',
+                    selector: specific(params.STAGING_BUILD), filter: 'release.txt'
+                script {
+                    env.VERIFIED_DIGEST = sh(
+                        script: 'bash ci/jenkins-release.sh verify', returnStdout: true
+                    ).trim()
+                    env.PRODUCTION_COMMIT = sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
+                }
+                stash name: 'verified-release', includes: 'release.txt'
+            }
+        }
+        stage('Approve production') {
+            steps {
+                script {
+                    if (!env.INVENTORY_PRODUCTION_APPROVERS?.trim()) {
+                        error('An administrator must configure INVENTORY_PRODUCTION_APPROVERS.')
+                    }
+                    input message: "Deploy staging #${params.STAGING_BUILD}, commit ${env.PRODUCTION_COMMIT}, image ${env.VERIFIED_DIGEST} to production?",
+                        ok: 'Promote and deploy', submitter: env.INVENTORY_PRODUCTION_APPROVERS
+                }
+            }
+        }
+        stage('Promote and verify production') {
+            agent { label 'inventory-production' }
+            steps {
+                deleteDir()
+                checkout scm
+                script {
+                    if (sh(script: 'git rev-parse HEAD', returnStdout: true).trim() != env.PRODUCTION_COMMIT) {
+                        error('The production checkout changed after approval. Start a new build.')
+                    }
+                }
+                unstash 'verified-release'
+                withCredentials([
+                    usernamePassword(credentialsId: 'inventory-dockerhub-production-read',
+                        usernameVariable: 'HUB_USER', passwordVariable: 'HUB_PASSWORD'),
+                    usernamePassword(credentialsId: 'inventory-harbor-production',
+                        usernameVariable: 'HARBOR_USER', passwordVariable: 'HARBOR_PASSWORD'),
+                    usernamePassword(credentialsId: 'inventory-production-db',
+                        usernameVariable: 'POSTGRES_USER', passwordVariable: 'POSTGRES_PASSWORD')
+                ]) {
+                    sh 'bash ci/jenkins-release.sh production'
+                }
+            }
+        }
+    }
+}
