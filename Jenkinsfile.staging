@@ -1,0 +1,36 @@
+pipeline {
+    agent { label 'inventory-staging' }
+    triggers { pollSCM('H/5 * * * *') }
+    options {
+        disableConcurrentBuilds()
+        timestamps()
+        timeout(time: 35, unit: 'MINUTES')
+        buildDiscarder(logRotator(numToKeepStr: '30', artifactNumToKeepStr: '30'))
+        copyArtifactPermission('inventory-production')
+    }
+    stages {
+        stage('Test') {
+            steps {
+                sh 'rm -f release.txt && java -version && bash ./gradlew --no-daemon test'
+            }
+            post {
+                always { junit 'build/test-results/test/*.xml' }
+            }
+        }
+        stage('Publish and verify staging') {
+            steps {
+                withCredentials([
+                    usernamePassword(credentialsId: 'inventory-dockerhub-staging',
+                        usernameVariable: 'HUB_USER', passwordVariable: 'HUB_PASSWORD'),
+                    usernamePassword(credentialsId: 'inventory-staging-db',
+                        usernameVariable: 'POSTGRES_USER', passwordVariable: 'POSTGRES_PASSWORD')
+                ]) {
+                    sh 'bash ci/jenkins-release.sh staging'
+                }
+            }
+        }
+    }
+    post {
+        success { archiveArtifacts artifacts: 'release.txt', fingerprint: true }
+    }
+}
